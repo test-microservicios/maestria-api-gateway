@@ -1,0 +1,67 @@
+# maestria-api-gateway — standalone polyrepo compose.
+#
+# Wiring contract:
+# - PROTO_PATH points at /app/protos/ where the Dockerfile copies the
+#   in-repo contracts/ directory. Each of the 5 gRPC clients
+#   (USER, CATALOG, MEDIA, ENROLLMENT, SALES) resolves its protoPath
+#   from this directory via the three-tier resolver in
+#   src/app.module.ts.
+# - The downstream gRPC services live in their own polyrepo composes
+#   (maestria-user-service, maestria-catalog-service, etc.). The
+#   *_SERVICE_URL env vars default to the matching
+#   <service>:<gRPC-port> pair so the gateway can resolve them on
+#   the external `maestria_network`.
+# - Auth0 env vars (AUTH0_ISSUER_URL, AUTH0_AUDIENCE) are passed
+#   through to the gateway. **The gateway is the SOLE Auth0
+#   validator** in the platform — the downstream services do not
+#   have these env vars in their compose files.
+# - The service joins the external `maestria_network` created by
+#   maestria-infra. Bring infra up first:
+#       docker network create maestria_network
+#       docker compose -f <maestria-infra>/docker-compose.yml up -d
+#       docker compose -f <maestria-catalog-service>/docker-compose.yml up -d
+#       docker compose -f <maestria-user-service>/docker-compose.yml up -d
+#       ...
+#       docker compose up
+
+services:
+  api-gateway:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    image: maestria-api-gateway:latest
+    container_name: maestria-api-gateway
+    restart: unless-stopped
+    environment:
+      PROTO_PATH: /app/protos
+      AUTH0_ISSUER_URL: ${AUTH0_ISSUER_URL}
+      AUTH0_AUDIENCE: ${AUTH0_AUDIENCE}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:3000}
+      # The 5 gRPC service URLs resolve the downstream services on
+      # the external `maestria_network`. Each default targets the
+      # standard gRPC port for that service (50051..50055).
+      USER_SERVICE_URL: user-service:50051
+      CATALOG_SERVICE_URL: catalog-service:50052
+      MEDIA_SERVICE_URL: media-service:50053
+      ENROLLMENT_SERVICE_URL: enrollment-service:50054
+      SALES_SERVICE_URL: sales-service:50055
+    ports:
+      - "3000:3000"
+    # NOTE: in the polyrepo topology, the downstream gRPC services
+    # live in their own polyrepo composes, not here. The boot order
+    # is documented in the README. Cross-repo service references are
+    # NOT modelled with `depends_on` here on purpose — they would tie
+    # this compose to the service names of other polyrepos, which is
+    # a layering violation. The healthcheck below gives the HTTP
+    # port a chance to come up.
+    healthcheck:
+      test: ["CMD", "node", "-e", "const n=require('net');const s=n.createConnection(3000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),3000);"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - maestria_network
+
+networks:
+  maestria_network:
+    external: true

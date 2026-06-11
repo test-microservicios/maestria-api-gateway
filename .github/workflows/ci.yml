@@ -1,0 +1,81 @@
+name: ci
+
+# `on:` is quoted below to avoid the YAML 1.1 `on: true` boolean trap
+# (some parsers, including PyYAML with default Loader, turn bare `on`
+# into the boolean `true` instead of treating it as a key).
+"on":
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    # The api-gateway is the only Auth0 validator. CI provides stub
+    # Auth0 env vars so the JwtStrategy constructor can run in a
+    # unit context. The actual JWKS endpoint is NOT contacted —
+    # Auth0 validation is exercised in the e2e suite, which mocks
+    # the guards.
+    env:
+      AUTH0_ISSUER_URL: https://example-tenant.auth0.com/
+      AUTH0_AUDIENCE: https://api.maestria-gateway.test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Source lint runs as part of the service's own ts-jest unit suite
+      # (structural autonomy tests are the quality gate for the gateway
+      # layout/config). This matches the pattern used by the other
+      # service repos in the polyrepo.
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        # `jest --passWithNoTests` so the suite is green even before
+        # the e2e specs are wired in. The structural autonomy + contracts
+        # sync suites are the load-bearing tests for this slice.
+        run: npm test
+
+      # Explicit `nest build` gate (runs against the standalone repo
+      # contents, NOT inside Docker). The Dockerfile does the in-image
+      # build separately as the next step, so a Nest build break is
+      # caught before any docker build is attempted.
+      - name: Build
+        run: npm run build
+
+      - name: Build (standalone NestJS image)
+        run: docker build -t maestria-api-gateway:ci .
+
+      - name: Verify container boots
+        # PROTO_PATH points at the in-image /app/protos (Dockerfile copies
+        # contracts/ -> /app/protos/ at build time). The gateway's
+        # src/app.module.ts three-tier resolver falls through to
+        # /app/protos when PROTO_PATH is unset AND <cwd>/contracts does
+        # not exist, so raw `docker run` is self-bootstrapping.
+        # We pass PROTO_PATH explicitly here to make the contract
+        # visible in the smoke-test logs.
+        env:
+          AUTH0_ISSUER_URL: https://example-tenant.auth0.com/
+          AUTH0_AUDIENCE: https://api.maestria-gateway.test
+        run: |
+          docker run --rm -d --name ci-api-gateway -p 3000:3000 \
+            -e PROTO_PATH=/app/protos \
+            -e AUTH0_ISSUER_URL=${AUTH0_ISSUER_URL} \
+            -e AUTH0_AUDIENCE=${AUTH0_AUDIENCE} \
+            -e USER_SERVICE_URL=localhost:50051 \
+            -e CATALOG_SERVICE_URL=localhost:50052 \
+            -e MEDIA_SERVICE_URL=localhost:50053 \
+            -e ENROLLMENT_SERVICE_URL=localhost:50054 \
+            -e SALES_SERVICE_URL=localhost:50055 \
+            maestria-api-gateway:ci
+          sleep 5
+          docker exec ci-api-gateway node -e "const n=require('net');const s=n.createConnection(3000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),3000);"
+          docker rm -f ci-api-gateway
